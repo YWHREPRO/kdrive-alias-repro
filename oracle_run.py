@@ -96,31 +96,33 @@ def main():
                                             ['direct','http://%s:%d/'%(HOST,PORT),hex(opts)])
 
     mnt='/Volumes/kdrivewebdav'
-    sh(['sudo','mkdir','-p',mnt])
-    sh(['sudo','chown','runner:staff',mnt])
     sh(['sudo','rm','-rf',mnt])
     sh(['sudo','mkdir','-p',mnt])
     sh(['sudo','chown','runner:staff',mnt])
-    mount_ok=False
-    for cmd in (['sudo','mount_webdav','http://%s:%d/'%(HOST,PORT),mnt],
-                ['mount_webdav','http://%s:%d/'%(HOST,PORT),mnt],
+    mount_ok=False; mount_as_root=False
+    # Prefer a user mount so the runner can read the mounted files.
+    for cmd in (['mount_webdav','http://%s:%d/'%(HOST,PORT),mnt],
+                ['sudo','mount_webdav','http://%s:%d/'%(HOST,PORT),mnt],
                 ['sudo','mount_webdav','-o','nosuid,noowners','http://%s:%d/'%(HOST,PORT),mnt]):
         print('\n=== MOUNT: %s ===' % ' '.join(cmd), flush=True)
         p=sh(cmd, timeout=45)
         if p and p.returncode==0:
-            mount_ok=True; break
+            mount_ok=True; mount_as_root=cmd[0]=='sudo'; break
     sh('mount | grep -i kdrivewebdav || true')
-    sh('ls -la %s || true' % mnt)
+    sh('sudo ls -la %s || true' % mnt)
     if mount_ok:
         # CF bookmark alias to a file on the mounted network volume.
         cf_alias='/tmp/webdav_cf.alias'
         try: os.unlink(cf_alias)
         except FileNotFoundError: pass
-        p=subprocess.run(['./oracle','write','file://%s/file.txt'%mnt,cf_alias],capture_output=True,text=True,timeout=30)
+        writer=['./oracle'] if not mount_as_root else ['sudo','./oracle']
+        p=subprocess.run(writer+['write','file://%s/file.txt'%mnt,cf_alias],capture_output=True,text=True,timeout=30)
         print('CF write alias exit=%s\nstdout:%s\nstderr:%s' % (p.returncode,p.stdout,p.stderr))
+        if mount_as_root:
+            sh(['sudo','chmod','644',cf_alias])
         # Finder alias (what the report says to use).
         before=set(glob.glob('/tmp/*alias*')+glob.glob('/tmp/*Alias*'))
-        script='tell application "Finder" to make alias file to (POSIX file "%s/file.txt") at (POSIX file "/tmp")' % mnt
+        script='tell application "Finder" to make new alias file at (POSIX file "/tmp") to (POSIX file "%s/file.txt")' % mnt
         p=sh(['osascript','-e',script], timeout=45)
         after=set(glob.glob('/tmp/*alias*')+glob.glob('/tmp/*Alias*'))
         finder_new=sorted(after-before)
