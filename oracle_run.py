@@ -1,0 +1,124 @@
+import http.server, socketserver, threading, subprocess, time, os, sys, shutil
+
+HOST='127.0.0.1'; PORT=18080
+LOG=[]; LOCK=threading.Lock()
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version='HTTP/1.1'
+    def log_message(self, fmt, *args):
+        pass
+    def _send(self, code, body=b'', headers=None):
+        self.send_response(code)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('DAV', '1,2')
+        self.send_header('Allow', 'OPTIONS, GET, HEAD, PROPFIND, PROPPATCH, MKCOL, DELETE, COPY, MOVE, LOCK, UNLOCK')
+        if headers:
+            for k,v in headers.items(): self.send_header(k,v)
+        self.end_headers()
+        if self.command != 'HEAD': self.wfile.write(body)
+    def do_OPTIONS(self): self._send(200)
+    def do_HEAD(self): self._send(200)
+    def do_GET(self):
+        self._send(200, b'hello from webdav\n', {'Content-Type':'text/plain'})
+    def do_PROPFIND(self):
+        body=b'''<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+ <D:response><D:href>/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype><D:getcontentlength>0</D:getcontentlength><D:getlastmodified>Wed, 26 Nov 2026 09:00:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+ <D:response><D:href>/file.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>18</D:getcontentlength><D:getlastmodified>Wed, 26 Nov 2026 09:00:00 GMT</D:getlastmodified></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+</D:multistatus>'''
+        self._send(207, body, {'Content-Type':'application/xml; charset=utf-8'})
+    def do_LOCK(self):
+        body=b'''<?xml version="1.0" encoding="utf-8"?><D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>infinity</D:depth><D:timeout>Second-3600</D:timeout><D:locktoken><D:href>opaquelocktoken:00000000-0000-0000-0000-000000000000</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>'''
+        self._send(200, body, {'Content-Type':'application/xml; charset=utf-8','Lock-Token':'<opaquelocktoken:00000000-0000-0000-0000-000000000000>'})
+    def do_UNLOCK(self): self._send(204)
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads=True
+    allow_reuse_address=True
+
+def start_server():
+    srv=Server((HOST,PORT), Handler)
+    t=threading.Thread(target=srv.serve_forever, daemon=True); t.start()
+    return srv
+
+def clear_log():
+    with LOCK: LOG.clear()
+
+def get_log():
+    with LOCK: return list(LOG)
+
+def run(label, args, timeout=25):
+    clear_log()
+    print('\n=== CASE: %s ===' % label, flush=True)
+    t0=time.time()
+    try:
+        p=subprocess.run(['./oracle']+args, capture_output=True, text=True, timeout=timeout)
+        print('exit=%s elapsed=%.1fs' % (p.returncode, time.time()-t0))
+        if p.stdout.strip(): print('stdout:\n'+p.stdout.strip())
+        if p.stderr.strip(): print('stderr:\n'+p.stderr.strip())
+    except subprocess.TimeoutExpired as e:
+        print('TIMEOUT after %ss' % timeout)
+        for stream in (e.stdout, e.stderr):
+            if stream:
+                if isinstance(stream, bytes): stream=stream.decode('utf-8','replace')
+                print(stream.strip())
+    time.sleep(2.0)
+    log=get_log()
+    print('server connections: %d' % len(log))
+    for line in log[:20]: print('  SERVER '+line)
+    return len(log)
+
+def main():
+    srv=start_server()
+    print('listener on %s:%d' % (HOST,PORT), flush=True)
+    results={}
+    # Direct bookmark data for a WebDAV URL.
+    for opts in (0x100,0x200,0x300):
+        results['direct_http_%#x'%opts]=run('direct http://%s:%d/ opts=%#x'%(HOST,PORT,opts),
+                                            ['direct','http://%s:%d/'%(HOST,PORT),hex(opts)])
+    # Mount the WebDAV share, create an alias to a file on it, unmount, resolve.
+    mnt='/tmp/webdavmnt'
+    shutil.rmtree(mnt, ignore_errors=True); os.makedirs(mnt, exist_ok=True)
+    alias='/tmp/webdav.alias'
+    try: os.unlink(alias)
+    except FileNotFoundError: pass
+    mount_ok=False
+    for cmd in (['mount_webdav','http://%s:%d/'%(HOST,PORT),mnt],
+                ['mount_webdav','-o','nosuid,noowners','http://%s:%d/'%(HOST,PORT),mnt],
+                ['mount_webdav','-s','http://%s:%d/'%(HOST,PORT),mnt]):
+        print('\n=== MOUNT: %s ===' % ' '.join(cmd), flush=True)
+        try:
+            p=subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+            print('exit=%s\nstdout:%s\nstderr:%s' % (p.returncode,p.stdout,p.stderr))
+            if p.returncode==0:
+                mount_ok=True; break
+        except Exception as e:
+            print('mount exception: %r' % (e,))
+    if mount_ok:
+        print('\nmounted contents:', flush=True)
+        try: print(subprocess.run(['ls','-la',mnt],capture_output=True,text=True,timeout=20).stdout)
+        except Exception as e: print('ls failed',e)
+        # Write alias while mounted, without resolving.
+        p=subprocess.run(['./oracle','write','file://%s/file.txt'%mnt,alias],capture_output=True,text=True,timeout=30)
+        print('write alias exit=%s\nstdout:%s\nstderr:%s' % (p.returncode,p.stdout,p.stderr))
+        subprocess.run(['umount',mnt],capture_output=True,text=True,timeout=30)
+        subprocess.run(['diskutil','unmount',mnt],capture_output=True,text=True,timeout=30)
+        time.sleep(1)
+        if os.path.exists(alias):
+            for opts in (0x100,0x200,0x300):
+                results['alias_%#x'%opts]=run('mounted-volume alias resolve opts=%#x'%opts,
+                                              ['resolve',alias,hex(opts)])
+    else:
+        print('\nMOUNT FAILED - skipped mounted-volume alias case', flush=True)
+    print('\n=== SUMMARY ===')
+    for k,v in results.items(): print('%s connections=%d' % (k,v))
+    # Verdict line for the workflow log
+    d100=results.get('direct_http_0x100',0)
+    d200=results.get('direct_http_0x200',0)
+    a100=results.get('alias_0x100',0)
+    a200=results.get('alias_0x200',0)
+    print('DIRECT_0x100=%d DIRECT_0x200=%d ALIAS_0x100=%d ALIAS_0x200=%d' % (d100,d200,a100,a200))
+    srv.shutdown()
+
+if __name__=='__main__':
+    main()

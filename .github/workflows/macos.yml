@@ -1,0 +1,71 @@
+name: kdrive-alias-oracle
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Environment
+        run: |
+          set -x
+          sw_vers || true
+          uname -a || true
+          command -v pkgutil otool clang mount_webdav umount diskutil codesign || true
+          python3 --version || true
+      - name: Download and verify shipped package
+        run: |
+          set -eux
+          curl -fL --retry 3 -o kDrive.pkg https://download.storage.infomaniak.com/drive/desktopclient/kDrive-4.0.3.1.pkg
+          shasum -a 256 kDrive.pkg | tee pkg.sha256
+          test "$(shasum -a 256 kDrive.pkg | awk '{print $1}')" = "a95360e52d4c9ee2e650fd723707a6ea88c54be8ee57e116b0df258c8d308ac6"
+      - name: Extract package and verify signature
+        run: |
+          set -eux
+          pkgutil --expand-full kDrive.pkg expanded
+          find expanded -maxdepth 6 -type d -name '*.app' -print | head
+          find expanded -maxdepth 8 -type f \( -name 'kDrive' -o -name 'kDrive_vfs_mac.dylib' -o -name 'QtCore' \) -print | head -80
+          APP=$(find expanded -type d -name 'kDrive.app' | head -1)
+          echo "APP=$APP"
+          codesign -dv --verbose=4 "$APP" 2>&1 | tee evidence-codesign.txt || true
+          codesign --verify --deep --strict "$APP" 2>&1 | tee -a evidence-codesign.txt || true
+      - name: Static disassembly of resolve call sites
+        run: |
+          set -eux
+          mkdir -p evidence
+          KDRIVE=$(find expanded -type f -name 'kDrive' | head -1)
+          VFS=$(find expanded -type f -name 'kDrive_vfs_mac.dylib' | head -1)
+          QTCORE=$(find expanded -type f -name 'QtCore' | head -1)
+          echo "KDRIVE=$KDRIVE" | tee evidence/disassembly.txt
+          echo "VFS=$VFS" | tee -a evidence/disassembly.txt
+          echo "QTCORE=$QTCORE" | tee -a evidence/disassembly.txt
+          for f in "$KDRIVE" "$VFS" "$QTCORE"; do
+            [ -n "$f" ] || continue
+            echo "===== $f =====" | tee -a evidence/disassembly.txt
+            file "$f" | tee -a evidence/disassembly.txt || true
+            echo "--- imported symbol ---" | tee -a evidence/disassembly.txt
+            otool -Iv "$f" 2>/dev/null | grep -i 'CFURLCreateByResolvingBookmarkData' | tee -a evidence/disassembly.txt || true
+            echo "--- call-site context ---" | tee -a evidence/disassembly.txt
+            otool -tvV "$f" > /tmp/disasm.txt 2>/dev/null || true
+            grep -n -B60 -A10 'CFURLCreateByResolvingBookmarkData' /tmp/disasm.txt | tail -240 | tee -a evidence/disassembly.txt || true
+          done
+      - name: Build bookmark resolve oracle
+        run: |
+          set -eux
+          clang -fobjc-arc -framework Foundation -framework CoreFoundation -o oracle oracle.m
+          ./oracle || true
+      - name: Dynamic resolve oracle (0x100 vs 0x200/0x300)
+        run: |
+          set -eux
+          python3 oracle_run.py 2>&1 | tee evidence/oracle.txt
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: kdrive-alias-evidence
+          path: |
+            evidence/
+            evidence-codesign.txt
+            pkg.sha256
