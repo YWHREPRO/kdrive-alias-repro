@@ -1,4 +1,4 @@
-import http.server, socketserver, threading, subprocess, time, os, sys, shutil
+import http.server, socketserver, threading, subprocess, time, os, sys, shutil, glob
 
 HOST='127.0.0.1'; PORT=18080
 LOG=[]; LOCK=threading.Lock()
@@ -35,6 +35,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads=True
     allow_reuse_address=True
+    def get_request(self):
+        conn, addr = super().get_request()
+        with LOCK: LOG.append('ACCEPT from %s:%s' % addr)
+        return conn, addr
 
 def start_server():
     srv=Server((HOST,PORT), Handler)
@@ -47,7 +51,7 @@ def clear_log():
 def get_log():
     with LOCK: return list(LOG)
 
-def run(label, args, timeout=25):
+def run(label, args, timeout=30):
     clear_log()
     print('\n=== CASE: %s ===' % label, flush=True)
     t0=time.time()
@@ -64,60 +68,81 @@ def run(label, args, timeout=25):
                 print(stream.strip())
     time.sleep(2.0)
     log=get_log()
-    print('server connections: %d' % len(log))
-    for line in log[:20]: print('  SERVER '+line)
+    print('server events: %d' % len(log))
+    for line in log[:30]: print('  SERVER '+line)
     return len(log)
+
+def sh(cmd, timeout=60, check=False):
+    print('\n$ %s' % (' '.join(cmd) if isinstance(cmd,list) else cmd), flush=True)
+    try:
+        p=subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=isinstance(cmd,str))
+        print('exit=%s' % p.returncode)
+        if p.stdout.strip(): print(p.stdout.strip())
+        if p.stderr.strip(): print('stderr:\n'+p.stderr.strip())
+        if check and p.returncode!=0: raise RuntimeError('command failed')
+        return p
+    except Exception as e:
+        print('exception: %r' % (e,))
+        if check: raise
+        return None
 
 def main():
     srv=start_server()
     print('listener on %s:%d' % (HOST,PORT), flush=True)
     results={}
-    # Direct bookmark data for a WebDAV URL.
+    # Direct bookmark data for a WebDAV URL (control).
     for opts in (0x100,0x200,0x300):
         results['direct_http_%#x'%opts]=run('direct http://%s:%d/ opts=%#x'%(HOST,PORT,opts),
                                             ['direct','http://%s:%d/'%(HOST,PORT),hex(opts)])
-    # Mount the WebDAV share, create an alias to a file on it, unmount, resolve.
-    mnt='/tmp/webdavmnt'
-    shutil.rmtree(mnt, ignore_errors=True); os.makedirs(mnt, exist_ok=True)
-    alias='/tmp/webdav.alias'
-    try: os.unlink(alias)
-    except FileNotFoundError: pass
+
+    mnt='/Volumes/kdrivewebdav'
+    sh(['sudo','mkdir','-p',mnt])
+    sh(['sudo','chown','runner:staff',mnt])
+    sh(['sudo','rm','-rf',mnt])
+    sh(['sudo','mkdir','-p',mnt])
+    sh(['sudo','chown','runner:staff',mnt])
     mount_ok=False
-    for cmd in (['mount_webdav','http://%s:%d/'%(HOST,PORT),mnt],
-                ['mount_webdav','-o','nosuid,noowners','http://%s:%d/'%(HOST,PORT),mnt],
-                ['mount_webdav','-s','http://%s:%d/'%(HOST,PORT),mnt]):
+    for cmd in (['sudo','mount_webdav','http://%s:%d/'%(HOST,PORT),mnt],
+                ['mount_webdav','http://%s:%d/'%(HOST,PORT),mnt],
+                ['sudo','mount_webdav','-o','nosuid,noowners','http://%s:%d/'%(HOST,PORT),mnt]):
         print('\n=== MOUNT: %s ===' % ' '.join(cmd), flush=True)
-        try:
-            p=subprocess.run(cmd, capture_output=True, text=True, timeout=40)
-            print('exit=%s\nstdout:%s\nstderr:%s' % (p.returncode,p.stdout,p.stderr))
-            if p.returncode==0:
-                mount_ok=True; break
-        except Exception as e:
-            print('mount exception: %r' % (e,))
+        p=sh(cmd, timeout=45)
+        if p and p.returncode==0:
+            mount_ok=True; break
+    sh('mount | grep -i kdrivewebdav || true')
+    sh('ls -la %s || true' % mnt)
     if mount_ok:
-        print('\nmounted contents:', flush=True)
-        try: print(subprocess.run(['ls','-la',mnt],capture_output=True,text=True,timeout=20).stdout)
-        except Exception as e: print('ls failed',e)
-        # Write alias while mounted, without resolving.
-        p=subprocess.run(['./oracle','write','file://%s/file.txt'%mnt,alias],capture_output=True,text=True,timeout=30)
-        print('write alias exit=%s\nstdout:%s\nstderr:%s' % (p.returncode,p.stdout,p.stderr))
-        subprocess.run(['umount',mnt],capture_output=True,text=True,timeout=30)
-        subprocess.run(['diskutil','unmount',mnt],capture_output=True,text=True,timeout=30)
+        # CF bookmark alias to a file on the mounted network volume.
+        cf_alias='/tmp/webdav_cf.alias'
+        try: os.unlink(cf_alias)
+        except FileNotFoundError: pass
+        p=subprocess.run(['./oracle','write','file://%s/file.txt'%mnt,cf_alias],capture_output=True,text=True,timeout=30)
+        print('CF write alias exit=%s\nstdout:%s\nstderr:%s' % (p.returncode,p.stdout,p.stderr))
+        # Finder alias (what the report says to use).
+        before=set(glob.glob('/tmp/*alias*')+glob.glob('/tmp/*Alias*'))
+        script='tell application "Finder" to make alias file to (POSIX file "%s/file.txt") at (POSIX file "/tmp")' % mnt
+        p=sh(['osascript','-e',script], timeout=45)
+        after=set(glob.glob('/tmp/*alias*')+glob.glob('/tmp/*Alias*'))
+        finder_new=sorted(after-before)
+        print('new Finder alias files: %r' % finder_new)
+        # Unmount and verify.
+        sh(['sudo','diskutil','unmount','force',mnt], timeout=45)
+        sh(['sudo','umount','-f',mnt], timeout=45)
+        sh('mount | grep -i kdrivewebdav || echo "NOT MOUNTED"')
         time.sleep(1)
-        if os.path.exists(alias):
+        aliases=[('cf',cf_alias)] + [('finder',a) for a in finder_new if os.path.isfile(a)]
+        for kind,alias in aliases:
+            print('\n### alias kind=%s path=%s size=%s' % (kind,alias,os.path.getsize(alias) if os.path.exists(alias) else 'missing'))
             for opts in (0x100,0x200,0x300):
-                results['alias_%#x'%opts]=run('mounted-volume alias resolve opts=%#x'%opts,
-                                              ['resolve',alias,hex(opts)])
+                results['%s_%#x'%(kind,opts)]=run('%s alias resolve opts=%#x'%(kind,opts),
+                                                   ['resolve',alias,hex(opts)])
     else:
         print('\nMOUNT FAILED - skipped mounted-volume alias case', flush=True)
     print('\n=== SUMMARY ===')
     for k,v in results.items(): print('%s connections=%d' % (k,v))
-    # Verdict line for the workflow log
-    d100=results.get('direct_http_0x100',0)
-    d200=results.get('direct_http_0x200',0)
-    a100=results.get('alias_0x100',0)
-    a200=results.get('alias_0x200',0)
-    print('DIRECT_0x100=%d DIRECT_0x200=%d ALIAS_0x100=%d ALIAS_0x200=%d' % (d100,d200,a100,a200))
+    print('DIRECT_0x100=%d DIRECT_0x200=%d' % (results.get('direct_http_0x100',0),results.get('direct_http_0x200',0)))
+    for k in ('cf_0x100','cf_0x200','finder_0x100','finder_0x200'):
+        if k in results: print('%s=%d' % (k.upper(),results[k]))
     srv.shutdown()
 
 if __name__=='__main__':
