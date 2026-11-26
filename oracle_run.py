@@ -8,6 +8,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
     def _send(self, code, body=b'', headers=None):
+        with LOCK:
+            LOG.append('REQUEST %s %s UA=%s' % (self.command, self.path, self.headers.get('User-Agent','')))
         self.send_response(code)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('DAV', '1,2')
